@@ -16,6 +16,8 @@ HIDDEN = [
     "views",
     "models",
     "utils",
+    "services",
+    "certifi",
     "PySide6.QtWidgets",
     "PySide6.QtGui",
     "PySide6.QtCore",

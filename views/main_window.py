@@ -27,12 +27,14 @@ from controllers.scan_controller import ScanController
 from controllers.ocr_controller import OCRController
 from controllers.export_controller import ExportController
 from controllers.visualization_controller import VisualizationController
+from controllers.update_controller import UpdateController
 from views.digitization_page import DigitizationPage
 from views.pdf_page import EditorPage
 from views.settings_page import SettingsPage
 from views.visualization_page import VisualizationPage
 from views.home_page import HomePage
 from views.widgets import ProcessListDialog
+from views.update_dialogs import DialogoNovedad, DialogoDescarga
 from views.theme import BG, SURFACE, SURFACE2, SURFACE3, BORDER, TEXT, TEXT_DIM, TEXT_SEC, ACCENT2, INFO, WARNING
 
 logger = logging.getLogger("docscan.main")
@@ -118,6 +120,7 @@ class MainWindow(QMainWindow):
         self._ocr    = OCRController(self._model, self._cfg, self)
         self._export = ExportController(self._model, self._cfg, self)
         self._viz    = VisualizationController(self._cfg, self)
+        self._update = UpdateController(self._cfg, self)
 
         self._pending_pages: list = []
         self._process_dialog: ProcessListDialog | None = None
@@ -165,6 +168,14 @@ class MainWindow(QMainWindow):
         # el combo del dispositivo ya tiene una selección antes de escanear —
         # evita que open_source(None) muestre el selector nativo de TWAIN.
         QTimer.singleShot(0, self._on_refresh_scanners)
+
+        # Chequeo de actualizaciones al arrancar (silencioso, best-effort).
+        # Diferido para no bloquear el primer paint; respeta la preferencia.
+        self._update_actual = None            # Actualizacion en curso de instalar
+        self._update_dlg = None               # DialogoDescarga activo
+        self._update_manual = False           # distingue chequeo manual del de arranque
+        if self._cfg.get("actualizacion", "buscar_al_arrancar", True):
+            QTimer.singleShot(0, self._check_updates_startup)
         logger.info("MainWindow inicializada")
 
     def _apply_window_icon(self):
@@ -566,6 +577,97 @@ class MainWindow(QMainWindow):
                     logger.exception("Error cargando autoguardado: %s", e)
             clear_autosave()
 
+    # ── Actualizaciones ──────────────────────────────────────────────────
+    def _check_updates_startup(self):
+        """Chequeo silencioso al arrancar: solo avisa si hay novedad no pospuesta."""
+        self._update_manual = False
+        self._update.buscar(silencioso=True)
+
+    def _check_updates_manual(self):
+        """Chequeo manual desde Ajustes: distingue los tres resultados."""
+        self._update_manual = True
+        self.statusBar().showMessage("Buscando actualizaciones…", 2000)
+        self._update.buscar(silencioso=False)
+
+    @Slot(object)
+    def _on_update_available(self, act):
+        # En el chequeo de arranque, no repreguntar por una versión pospuesta.
+        if not self._update_manual and self._update.es_pospuesta(act.version):
+            logger.info("Versión %s pospuesta; no se avisa al arrancar", act.version)
+            return
+        from version import __version__
+        dlg = DialogoNovedad(self, __version__, act)
+        dlg.exec()
+        if dlg.resultado() == "instalar":
+            self._start_update_download(act)
+        elif not self._update_manual:
+            # «Ahora no» al arrancar: posponer esta versión.
+            self._update.posponer(act.version)
+
+    @Slot(str)
+    def _on_update_al_dia(self, instalada: str):
+        if self._update_manual:
+            QMessageBox.information(
+                self, "Actualizaciones",
+                f"Ya tienes la última versión instalada ({instalada}).")
+
+    @Slot(str)
+    def _on_update_consulta_fallo(self, motivo: str):
+        # Solo llega en chequeo manual (estricto). Nunca mentir «está al día».
+        QMessageBox.warning(
+            self, "Actualizaciones",
+            f"{motivo}\n\nPuedes revisar el registro en Configuración > "
+            f"Diagnóstico.")
+
+    def _start_update_download(self, act):
+        self._update_actual = act
+        self._update_dlg = DialogoDescarga(self)
+        self._update_dlg.cancelar_solicitado.connect(self._update.cancelar_descarga)
+        self._update_dlg.reintentar_solicitado.connect(
+            lambda: self._update.descargar(self._update_actual))
+        self._update.descargar(act)
+        self._update_dlg.exec()
+
+    @Slot(int, int)
+    def _on_update_progreso(self, bajados: int, total: int):
+        if self._update_dlg is not None:
+            try:
+                self._update_dlg.set_progreso(bajados, total)
+            except RuntimeError:
+                self._update_dlg = None
+
+    @Slot(str)
+    def _on_update_descargada(self, ruta: str):
+        if self._update_dlg is None:
+            return
+        try:
+            self._update_dlg.set_verificando()
+            self._update_dlg.set_instalando()
+        except RuntimeError:
+            self._update_dlg = None
+            return
+        # La app no se cierra a sí misma: lo hace el instalador.
+        try:
+            self._update.instalar(ruta)
+        except Exception as e:
+            logger.exception("No se pudo lanzar el instalador")
+            try:
+                self._update_dlg.set_error(f"No se pudo iniciar la instalación: {e}")
+            except RuntimeError:
+                self._update_dlg = None
+
+    @Slot(str)
+    def _on_update_descarga_error(self, motivo: str):
+        if self._update_dlg is not None:
+            try:
+                self._update_dlg.set_error(motivo)
+            except RuntimeError:
+                self._update_dlg = None
+
+    @Slot()
+    def _on_update_descarga_cancelada(self):
+        self._update_dlg = None
+
     def _refresh_all_views(self):
         pages = self._model.pages
         self._doc_page.rebuild(pages)
@@ -748,6 +850,16 @@ class MainWindow(QMainWindow):
             lambda: self.statusBar().showMessage("Configuraci\u00f3n guardada", 3000))
         self._sett_page.settings_saved.connect(self._viz_page.on_settings_saved)
         self._sett_page.settings_saved.connect(self._doc_page.on_settings_saved)
+
+        # Actualizaciones
+        self._sett_page.check_updates_requested.connect(self._check_updates_manual)
+        self._update.hay_actualizacion.connect(self._on_update_available)
+        self._update.al_dia.connect(self._on_update_al_dia)
+        self._update.consulta_fallo.connect(self._on_update_consulta_fallo)
+        self._update.descarga_progreso.connect(self._on_update_progreso)
+        self._update.descarga_lista.connect(self._on_update_descargada)
+        self._update.descarga_error.connect(self._on_update_descarga_error)
+        self._update.descarga_cancelada.connect(self._on_update_descarga_cancelada)
         self._viz.scan_started.connect(self._on_viz_scan_started)
         self._viz.scan_progress.connect(self._on_viz_scan_progress)
         self._viz.scan_finished.connect(self._on_viz_scan_finished)

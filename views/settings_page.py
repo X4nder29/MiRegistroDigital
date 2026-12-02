@@ -10,11 +10,13 @@ from PySide6.QtGui import QKeySequence, QDesktopServices
 
 from models.config_model import ConfigModel, DEFAULTS
 from utils import log_console
+from version import __version__
 from views.theme import SURFACE, SUCCESS, TEXT_DIM
 
 
 class SettingsPage(QWidget):
     settings_saved = Signal()
+    check_updates_requested = Signal()
 
     def __init__(self, config: ConfigModel, parent=None):
         super().__init__(parent)
@@ -60,6 +62,7 @@ class SettingsPage(QWidget):
         cv.addWidget(self._output_group())
         cv.addWidget(self._ant_group())
         cv.addWidget(self._visualization_group())
+        cv.addWidget(self._updates_group())
         cv.addWidget(self._shortcuts_group())
         cv.addWidget(self._diagnostics_group())
         cv.addStretch()
@@ -174,6 +177,33 @@ class SettingsPage(QWidget):
         f.addRow("", fixed)
         return box
 
+    def _updates_group(self) -> QGroupBox:
+        box = QGroupBox("Actualizaciones")
+        v = QVBoxLayout(box)
+
+        ver = QLabel(f"Versión instalada: {__version__}")
+        ver.setStyleSheet(f"color:{TEXT_DIM}; border:none;")
+        v.addWidget(ver)
+
+        self._upd_startup = QCheckBox("Buscar actualizaciones al arrancar")
+        v.addWidget(self._upd_startup)
+
+        f = QFormLayout()
+        self._upd_canal = QLineEdit()
+        self._upd_canal.setPlaceholderText(
+            "URL del manifiesto (opcional; vacío = canal de fábrica)")
+        f.addRow("Canal:", self._upd_canal)
+        v.addLayout(f)
+
+        row = QHBoxLayout()
+        self._btn_buscar_upd = QPushButton("Buscar actualizaciones ahora")
+        self._btn_buscar_upd.setFixedHeight(32)
+        self._btn_buscar_upd.clicked.connect(self.check_updates_requested.emit)
+        row.addWidget(self._btn_buscar_upd)
+        row.addStretch()
+        v.addLayout(row)
+        return box
+
     def _diagnostics_group(self) -> QGroupBox:
         box = QGroupBox("Diagnóstico")
         v = QVBoxLayout(box)
@@ -248,6 +278,8 @@ class SettingsPage(QWidget):
         self._serial_ini.setValue(c.get("antecedentes", "serial_inicial", 1))
         self._padding.setValue(c.get("antecedentes", "serial_padding", 5))
         self._viz_root.setText(c.get("visualization", "root_folder", ""))
+        self._upd_startup.setChecked(c.get("actualizacion", "buscar_al_arrancar", True))
+        self._upd_canal.setText(c.get("actualizacion", "canal", ""))
         for key, _ in self.SHORTCUTS:
             default = DEFAULTS["shortcuts"].get(key, "")
             self._shortcut_edits[key].setKeySequence(
@@ -267,6 +299,8 @@ class SettingsPage(QWidget):
         c.set("antecedentes", "serial_inicial",        self._serial_ini.value())
         c.set("antecedentes", "serial_padding",        self._padding.value())
         c.set("visualization", "root_folder",          self._viz_root.text().strip())
+        c.set("actualizacion", "buscar_al_arrancar",    self._upd_startup.isChecked())
+        c.set("actualizacion", "canal",                 self._upd_canal.text().strip())
         for key, _ in self.SHORTCUTS:
             c.set("shortcuts", key, self._shortcut_edits[key].keySequence().toString())
         c.save()

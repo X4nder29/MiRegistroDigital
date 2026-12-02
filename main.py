@@ -6,6 +6,7 @@ from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QFontDatabase, QIcon
 
 from utils import log_console
+from version import __version__
 from views.main_window import MainWindow
 from views.theme import apply_palette, STYLESHEET
 
@@ -22,7 +23,52 @@ def exception_hook(exc_type, exc_value, exc_tb):
         pass
 
 
+def _run_diagnostico() -> int:
+    """Escribe un informe de estado (canal, última versión, si hay novedad).
+
+    Pensado para el ``.exe`` sin consola: vuelca a un fichero y, si hay consola,
+    también por pantalla. Usa el modo estricto para distinguir «al día» de un
+    fallo de consulta.
+    """
+    from pathlib import Path as _Path
+    from version import __version__
+    from services import actualizacion as svc
+
+    lineas = [
+        "MiRegistroDigital — informe de diagnóstico",
+        f"Versión instalada: {__version__}",
+        f"Canal: {svc.URL_MANIFIESTO}",
+    ]
+    try:
+        act = svc.consultar(silencioso=False)
+        lineas.append(f"Última versión publicada: {act.version}")
+        lineas.append(
+            "Hay novedad: "
+            + ("sí" if svc.hay_novedad(__version__, act.version) else "no"))
+    except Exception as e:
+        lineas.append(f"No se pudo consultar: {e}")
+
+    informe = "\n".join(lineas) + "\n"
+    destino = _Path.home() / ".miregistrodigital" / "diagnostico.txt"
+    try:
+        destino.parent.mkdir(parents=True, exist_ok=True)
+        destino.write_text(informe, "utf-8")
+    except OSError:
+        pass
+    if sys.stdout is not None:
+        print(informe)
+    return 0
+
+
 def main():
+    # Flags de línea de comandos que no arrancan la interfaz.
+    if "--uninstall" in sys.argv:
+        # Invocado por el desinstalador (ver installer/setup.iss). No se toca la
+        # carpeta de datos del usuario; simplemente se sale sin abrir la ventana.
+        return
+    if "--diagnostico" in sys.argv:
+        raise SystemExit(_run_diagnostico())
+
     sys.excepthook = exception_hook
 
     # Fichero rotativo + historial en memoria; el historial es lo que se vuelca
@@ -52,7 +98,7 @@ def main():
 
     app = QApplication(sys.argv)
     app.setApplicationName("MiRegistroDigital")
-    app.setApplicationVersion("1.0.0")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("MiRegistroDigital")
 
     # ── Cargar fuente ──────────────────────────────────────────────
