@@ -17,7 +17,16 @@ DEFAULTS: dict[str, Any] = {
     "ui":           {"last_page": "import"},
     "shortcuts":    {"import_pdf": "Ctrl+P",
                      "scan": "Ctrl+K",
-                     "bookmark": "Ctrl+B"},
+                     "bookmark": "Ctrl+B",
+                     "bookmark_increment": "Ctrl+Shift+B",
+                     "zoom_in": "Ctrl++",
+                     "zoom_out": "Ctrl+-",
+                     "zoom_fit": "Ctrl+0",
+                     "open_project": "Ctrl+O",
+                     "save": "Ctrl+S",
+                     "save_as": "Ctrl+Shift+S",
+                     "close_project": "Ctrl+W",
+                     "quit": "Ctrl+Q"},
 }
 CONFIG_PATH = Path.home() / ".miregistrodigital" / "config.json"
 

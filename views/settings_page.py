@@ -3,13 +3,14 @@ from __future__ import annotations
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QGroupBox, QSpinBox, QCheckBox, QLineEdit, QFileDialog,
-    QFormLayout, QFrame, QScrollArea, QKeySequenceEdit,
+    QFormLayout, QFrame, QScrollArea, QKeySequenceEdit, QMessageBox,
 )
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QKeySequence
+from PySide6.QtCore import Qt, Signal, QUrl
+from PySide6.QtGui import QKeySequence, QDesktopServices
 
-from models.config_model import ConfigModel
-from views.theme import SURFACE, SUCCESS
+from models.config_model import ConfigModel, DEFAULTS
+from utils import log_console
+from views.theme import SURFACE, SUCCESS, TEXT_DIM
 
 
 class SettingsPage(QWidget):
@@ -60,6 +61,7 @@ class SettingsPage(QWidget):
         cv.addWidget(self._ant_group())
         cv.addWidget(self._visualization_group())
         cv.addWidget(self._shortcuts_group())
+        cv.addWidget(self._diagnostics_group())
         cv.addStretch()
 
         scroll.setWidget(container)
@@ -135,16 +137,102 @@ class SettingsPage(QWidget):
         f.addRow("Carpeta raíz:", row)
         return box
 
+    #: (clave en ConfigModel, etiqueta). Alimenta la UI, _load y _save, para
+    #: que añadir un atajo sea una sola línea en vez de tres sitios.
+    SHORTCUTS = [
+        ("import_pdf", "Importar PDF:"),
+        ("scan", "Escanear:"),
+        ("bookmark", "Añadir marcador:"),
+        ("bookmark_increment", "Marcador siguiente (+1):"),
+        ("zoom_in", "Acercar:"),
+        ("zoom_out", "Alejar:"),
+        ("zoom_fit", "Ajustar a ventana:"),
+        ("open_project", "Abrir proyecto:"),
+        ("save", "Guardar:"),
+        ("save_as", "Guardar como:"),
+        ("close_project", "Cerrar proyecto:"),
+        ("quit", "Salir:"),
+    ]
+
     def _shortcuts_group(self) -> QGroupBox:
         box = QGroupBox("Atajos de teclado")
         f = QFormLayout(box)
-        self._shortcut_import_pdf = QKeySequenceEdit()
-        self._shortcut_import_pdf.setFixedWidth(220)
-        f.addRow("Importar PDF:", self._shortcut_import_pdf)
-        self._shortcut_scan = QKeySequenceEdit()
-        self._shortcut_scan.setFixedWidth(220)
-        f.addRow("Escanear:", self._shortcut_scan)
+        self._shortcut_edits = {}
+        for key, label in self.SHORTCUTS:
+            edit = QKeySequenceEdit()
+            edit.setFixedWidth(220)
+            self._shortcut_edits[key] = edit
+            f.addRow(label, edit)
+
+        # Teclas cableadas en keyPressEvent, no como QShortcut: no se pueden
+        # reasignar sin rehacer ese manejo, así que se documentan aquí.
+        fixed = QLabel(
+            "Fijos:  ← / →  navegar entre páginas  ·  Esc  salir de la selección "
+            "de área  ·  Ctrl+=  acercar (alias)  ·  Ctrl+rueda  zoom")
+        fixed.setWordWrap(True)
+        fixed.setStyleSheet(f"color:{TEXT_DIM}; font-size:8pt; border:none;")
+        f.addRow("", fixed)
         return box
+
+    def _diagnostics_group(self) -> QGroupBox:
+        box = QGroupBox("Diagnóstico")
+        v = QVBoxLayout(box)
+
+        hint = QLabel(
+            "Abre una ventana de terminal con el stacktrace de la ejecución: "
+            "vuelca todo lo ocurrido desde el arranque y después sigue en vivo.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{TEXT_DIM}; border:none;")
+        v.addWidget(hint)
+
+        row = QHBoxLayout()
+        self._btn_console = QPushButton("Abrir consola de errores")
+        self._btn_console.setFixedHeight(32)
+        self._btn_console.clicked.connect(self._toggle_console)
+        btn_logs = QPushButton("Abrir carpeta de logs")
+        btn_logs.setFixedHeight(32)
+        btn_logs.clicked.connect(self._open_log_folder)
+        row.addWidget(self._btn_console)
+        row.addWidget(btn_logs)
+        row.addStretch()
+        v.addLayout(row)
+
+        path = QLabel(str(log_console.LOG_FILE))
+        path.setStyleSheet(f"color:{TEXT_DIM}; font-size:8pt; border:none;")
+        path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        v.addWidget(path)
+
+        self._refresh_console_button()
+        return box
+
+    def _toggle_console(self):
+        """Un solo botón abre o cierra la consola, según su estado."""
+        if log_console.is_open():
+            ok, msg = log_console.close_console()
+        else:
+            ok, msg = log_console.open_console()
+        self._refresh_console_button()
+        if ok:
+            return
+        QMessageBox.warning(
+            self, "Consola de errores",
+            f"{msg}\n\nEl log completo está en:\n{log_console.LOG_FILE}")
+
+    def _open_log_folder(self):
+        log_console.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_console.LOG_DIR)))
+
+    def _refresh_console_button(self):
+        if not log_console.is_open():
+            self._btn_console.setText("Abrir consola de errores")
+            self._btn_console.setEnabled(True)
+        elif log_console.can_close():
+            self._btn_console.setText("Cerrar consola de errores")
+            self._btn_console.setEnabled(True)
+        else:
+            # Consola heredada de la terminal que lanzó la app: no es nuestra.
+            self._btn_console.setText("Consola activa (terminal)")
+            self._btn_console.setEnabled(False)
 
     def _load(self):
         c = self._cfg
@@ -160,8 +248,10 @@ class SettingsPage(QWidget):
         self._serial_ini.setValue(c.get("antecedentes", "serial_inicial", 1))
         self._padding.setValue(c.get("antecedentes", "serial_padding", 5))
         self._viz_root.setText(c.get("visualization", "root_folder", ""))
-        self._shortcut_import_pdf.setKeySequence(QKeySequence(c.get("shortcuts", "import_pdf", "Ctrl+P")))
-        self._shortcut_scan.setKeySequence(QKeySequence(c.get("shortcuts", "scan", "Ctrl+K")))
+        for key, _ in self.SHORTCUTS:
+            default = DEFAULTS["shortcuts"].get(key, "")
+            self._shortcut_edits[key].setKeySequence(
+                QKeySequence(c.get("shortcuts", key, default)))
 
     def _save(self):
         c = self._cfg
@@ -177,8 +267,8 @@ class SettingsPage(QWidget):
         c.set("antecedentes", "serial_inicial",        self._serial_ini.value())
         c.set("antecedentes", "serial_padding",        self._padding.value())
         c.set("visualization", "root_folder",          self._viz_root.text().strip())
-        c.set("shortcuts",    "import_pdf",              self._shortcut_import_pdf.keySequence().toString())
-        c.set("shortcuts",    "scan",                    self._shortcut_scan.keySequence().toString())
+        for key, _ in self.SHORTCUTS:
+            c.set("shortcuts", key, self._shortcut_edits[key].keySequence().toString())
         c.save()
         self._banner.setVisible(True)
         from PySide6.QtCore import QTimer

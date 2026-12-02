@@ -482,6 +482,8 @@ class CommentDialog(QDialog):
 
 
 class ProcessItem(QFrame):
+    cancel_requested = Signal(str)
+
     def __init__(self, job_id: str, label: str, total: int, parent=None):
         super().__init__(parent)
         self.job_id = job_id
@@ -514,10 +516,16 @@ class ProcessItem(QFrame):
         iv.addWidget(self._status)
         lay.addWidget(info, 1)
 
+        # Cancelar el trabajo. Visible mientras está activo; al terminar deja
+        # de tener sentido y se oculta.
         self._btn = QPushButton("✕")
         self._btn.setFixedSize(24, 24)
-        self._btn.setVisible(False)
+        self._btn.setToolTip("Cancelar este proceso")
+        self._btn.clicked.connect(lambda: self.cancel_requested.emit(self.job_id))
         lay.addWidget(self._btn)
+
+    def set_cancellable(self, on: bool):
+        self._btn.setVisible(on)
 
     def update(self, current: int, total: int, status_text: str,
                status_color: str = TEXT_DIM, done: bool = False):
@@ -528,6 +536,8 @@ class ProcessItem(QFrame):
 
 
 class ProcessListDialog(QDialog):
+    cancel_requested = Signal(str)   # job_id
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Procesos activos")
@@ -570,8 +580,14 @@ class ProcessListDialog(QDialog):
     def add_job(self, job_id: str, label: str, total: int):
         self._placeholder.setVisible(False)
         item = ProcessItem(job_id, label, total)
+        item.cancel_requested.connect(self.cancel_requested)
         self._items[job_id] = item
         self._list.insertWidget(self._list.count() - 1, item)
+
+    def set_job_cancellable(self, job_id: str, on: bool):
+        item = self._items.get(job_id)
+        if item:
+            item.set_cancellable(on)
 
     def update_job(self, job_id: str, current: int, total: int):
         item = self._items.get(job_id)
@@ -582,17 +598,19 @@ class ProcessListDialog(QDialog):
         item = self._items.get(job_id)
         if item:
             item.update(1, 1, "Completado", TEXT_DIM, done=True)
-            item._btn.setVisible(True)
+            item.set_cancellable(False)
 
     def set_job_error(self, job_id: str, msg: str):
         item = self._items.get(job_id)
         if item:
             item.update(0, 1, f"Error: {msg}", DANGER)
+            item.set_cancellable(False)
 
     def set_job_cancelled(self, job_id: str):
         item = self._items.get(job_id)
         if item:
             item.update(0, 1, "Cancelado", TEXT_DIM)
+            item.set_cancellable(False)
 
     def remove_job(self, job_id: str):
         item = self._items.pop(job_id, None)

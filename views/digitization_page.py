@@ -152,12 +152,6 @@ class DigitizationPage(QWidget):
     # ── Export ──
     export_civil_requested       = Signal(str)
     export_bookmark_requested    = Signal(str)
-    export_original_pdf_requested = Signal(str)
-
-    export_ant_single_pdf         = Signal(dict)
-    export_ant_split_bookmark     = Signal(dict)
-
-    merge_requested            = Signal(list, str)
 
     # Tabla OCR: 4 columnas. Marcador/Comentario se muestran en la pestaña Info
     # y en las miniaturas, no aquí.
@@ -234,16 +228,106 @@ class DigitizationPage(QWidget):
 
         # Atajo para añadir marcador a la página actual — recupera la función
         # que tenía la antigua "Vista completa" (FullscreenViewer, Ctrl+B).
+        # Esc sale del modo de selección de área; el indicador lo anuncia.
+        QShortcut(QKeySequence("Esc"), self, self._cancel_ocr_area)
+
         bm_seq = "Ctrl+B"
+        inc_seq = "Ctrl+Shift+B"
         if self._cfg:
             bm_seq = self._cfg.get("shortcuts", "bookmark", bm_seq)
-        QShortcut(QKeySequence(bm_seq), self, self._shortcut_add_bookmark)
+            inc_seq = self._cfg.get("shortcuts", "bookmark_increment", inc_seq)
+        self._sc_bookmark = QShortcut(QKeySequence(bm_seq), self,
+                                      self._shortcut_add_bookmark)
+        self._sc_bookmark_inc = QShortcut(QKeySequence(inc_seq), self,
+                                          self._shortcut_add_numbered_bookmark)
+
+    def _cancel_ocr_area(self):
+        """Esc: abandona la selección de área si está activa (si no, nada)."""
+        if self._btn_ocr_area.isChecked():
+            self._btn_ocr_area.setChecked(False)  # dispara _toggle_ocr_area
 
     def _shortcut_add_bookmark(self):
         """Añade un marcador a la página en vista previa (mismo flujo que el
         botón "Añadir" de la pestaña Info). No hace nada sin página activa."""
         if self._current_idx >= 0:
             self._info_add_bookmark()
+
+    def _shortcut_add_numbered_bookmark(self):
+        """Atajo ágil de numeración: añade a la página activa un marcador cuyo
+        valor es el del marcador numérico anterior + 1. El usuario crea el primer
+        marcador (numérico) a mano; a partir de ahí, cada pulsación continúa la
+        secuencia en la página que esté en vista previa. Si aún no hay ningún
+        marcador numérico del que partir, avisa y no hace nada."""
+        if self._current_idx < 0:
+            return
+        ref = self._prev_numeric_bookmark(self._current_idx)
+        if ref is None:
+            self._notify("Añade primero un marcador numérico para poder continuar "
+                         "la numeración.")
+            return
+        value, width = ref
+        next_label = str(value + 1).zfill(width)
+        model = self._model()
+        page = model.get(self._current_idx) if model else None
+        if page is None:
+            return
+        labels = list(page.bookmarks) if page.bookmarks else (
+            [(1, page.bookmark)] if page.bookmark else [])
+        labels.append((1, next_label))
+        self._emit_bookmarks(labels)
+        self._notify(f"Marcador «{next_label}» añadido a la página "
+                     f"{self._current_idx + 1}.")
+
+    def _prev_numeric_bookmark(self, from_idx: int) -> tuple[int, int] | None:
+        """Recorre las páginas hacia atrás desde ``from_idx`` (incluida) y
+        devuelve ``(valor, ancho)`` del mayor marcador puramente numérico de la
+        primera página que tenga alguno, o ``None`` si no hay ninguno. El ancho
+        conserva los ceros a la izquierda («007» → ancho 3, siguiente «008»)."""
+        model = self._model()
+        if model is None:
+            return None
+        for i in range(from_idx, -1, -1):
+            pd = model.get(i)
+            if pd is None:
+                continue
+            entries = pd.bookmarks if pd.bookmarks else (
+                [(1, pd.bookmark)] if pd.bookmark else [])
+            best: tuple[int, int] | None = None
+            for _lvl, title in entries:
+                t = (title or "").strip()
+                if t.isascii() and t.isdigit():
+                    v = int(t)
+                    if best is None or v > best[0]:
+                        best = (v, len(t))
+            if best is not None:
+                return best
+        return None
+
+    def _model(self):
+        """Modelo de páginas vivo (vive en MainWindow). Mismo patrón de acceso
+        que el resto de la página."""
+        from PySide6.QtWidgets import QApplication
+        mw = QApplication.instance().activeWindow()
+        if mw and hasattr(mw, "_model"):
+            return mw._model
+        return None
+
+    def _notify(self, msg: str):
+        """Mensaje transitorio en la barra de estado de la ventana principal."""
+        from PySide6.QtWidgets import QApplication
+        mw = QApplication.instance().activeWindow()
+        if mw and hasattr(mw, "statusBar"):
+            mw.statusBar().showMessage(msg, 4000)
+
+    def on_settings_saved(self):
+        """Reaplica los atajos configurables sin reiniciar la app."""
+        if not self._cfg:
+            return
+        self._sc_bookmark.setKey(
+            QKeySequence(self._cfg.get("shortcuts", "bookmark", "Ctrl+B")))
+        self._sc_bookmark_inc.setKey(
+            QKeySequence(self._cfg.get("shortcuts", "bookmark_increment",
+                                       "Ctrl+Shift+B")))
 
     def _build_empty_state(self) -> QWidget:
         w = QWidget()
@@ -312,9 +396,15 @@ class DigitizationPage(QWidget):
         scroll.setWidget(self.viewer)
         v.addWidget(scroll, 1)
 
-        for seq in ("Ctrl++", "Ctrl+=", "Ctrl+-", "Ctrl+0"):
-            slot = self._zoom_fit if seq == "Ctrl+0" else (self._zoom_out if seq == "Ctrl+-" else self._zoom_in)
-            QShortcut(QKeySequence(seq), self, slot)
+        # Ctrl+= queda como alias fijo de acercar: en muchos teclados el "+"
+        # exige Shift y Ctrl+= es lo que el usuario acaba pulsando.
+        g = (lambda k, d: self._cfg.get("shortcuts", k, d) if self._cfg else d)
+        for seq, slot in ((g("zoom_in", "Ctrl++"), self._zoom_in),
+                          ("Ctrl+=", self._zoom_in),
+                          (g("zoom_out", "Ctrl+-"), self._zoom_out),
+                          (g("zoom_fit", "Ctrl+0"), self._zoom_fit)):
+            if seq:
+                QShortcut(QKeySequence(seq), self, slot)
 
         return panel
 
@@ -772,7 +862,7 @@ class DigitizationPage(QWidget):
         # fila necesitaba 481 px y el panel puede estrecharse hasta 300, así que
         # las etiquetas de los botones se recortaban a "a(", "p:", "t l".
         bottom = QFrame()
-        bottom.setFixedHeight(78)
+        bottom.setMinimumHeight(78)
         bottom.setObjectName("ocrBottomBar")
         bottom.setStyleSheet(f"#ocrBottomBar {{ background:{SURFACE}; border:none; }}")
         bl = QVBoxLayout(bottom)
@@ -839,6 +929,15 @@ class DigitizationPage(QWidget):
         actions_row.addWidget(self._btn_ocr_all)
         actions_row.addStretch()
 
+        # Indicador del modo de selección de área. El botón 'Área' es
+        # checkable pero la hoja global no estiliza QPushButton:checked, así
+        # que sin esto no había forma de saber que el modo estaba activo.
+        self._ocr_area_hint = QLabel(
+            "◉  Selecciona el área: arrastra sobre la vista previa  ·  Esc para cancelar")
+        self._ocr_area_hint.setVisible(False)
+        self._ocr_area_hint.setStyleSheet(
+            f"color:{WARNING}; font-size:8pt; font-weight:bold; border:none;")
+        bl.addWidget(self._ocr_area_hint)
         bl.addLayout(status_row)
         bl.addLayout(actions_row)
         v.addWidget(bottom)
@@ -848,8 +947,21 @@ class DigitizationPage(QWidget):
     def _toggle_ocr_area(self, checked: bool):
         """Activa/desactiva el modo de selección de área sobre la vista previa."""
         self.viewer.enable_area_selection(checked)
+        self._set_area_mode_indicator(checked)
         if checked:
             self._tabs.setCurrentIndex(3)  # asegura visible la pestaña OCR
+
+    def _set_area_mode_indicator(self, active: bool):
+        """Refleja en la UI si el modo de selección de área está activo."""
+        self._ocr_area_hint.setVisible(active)
+        if active:
+            self._btn_ocr_area.setStyleSheet(
+                f"QPushButton {{ background:{WARNING}; color:{BG};"
+                f" font-weight:bold; border:1px solid {WARNING};"
+                f" border-radius:4px; }}")
+        else:
+            self._btn_ocr_area.setStyleSheet("")
+        self._btn_ocr_area.setText("Área ◉" if active else "Área")
 
     def _on_viewer_area_selected(self, x1: float, y1: float, x2: float, y2: float):
         """El usuario terminó de dibujar el área en la vista previa."""
@@ -857,6 +969,7 @@ class DigitizationPage(QWidget):
         self.ocr_area_saved.emit(idx, x1, y1, x2, y2)
         self._btn_ocr_area.setChecked(False)
         self.viewer.enable_area_selection(False)
+        self._set_area_mode_indicator(False)
 
     # ── Tab: Export ──
 
@@ -887,29 +1000,6 @@ class DigitizationPage(QWidget):
         al = QVBoxLayout(civil_grp)
         al.setSpacing(8)
 
-        rng_row = QHBoxLayout()
-        rng_row.setSpacing(8)
-        self._ant_chk_range = QCheckBox("Rango")
-        self._ant_chk_range.stateChanged.connect(self._toggle_ant_range)
-        self._ant_desde = QSpinBox()
-        self._ant_desde.setRange(1, 9999)
-        self._ant_desde.setEnabled(False)
-        self._ant_desde.setFixedWidth(78)
-        self._ant_hasta = QSpinBox()
-        self._ant_hasta.setRange(1, 9999)
-        self._ant_hasta.setValue(100)
-        self._ant_hasta.setEnabled(False)
-        self._ant_hasta.setFixedWidth(78)
-        rng_row.addWidget(self._ant_chk_range)
-        rng_row.addWidget(QLabel("Desde:"))
-        rng_row.addWidget(self._ant_desde)
-        rng_row.addWidget(QLabel("Hasta:"))
-        rng_row.addWidget(self._ant_hasta)
-        rng_row.addStretch()
-        al.addLayout(rng_row)
-
-        al.addSpacing(8)  # separa el filtro (rango) de las acciones de exportación
-
         self._btn_exp_civil = QPushButton("ZIP — un PDF por página (serial)")
         self._btn_exp_civil.setProperty("primary", True)
         self._btn_exp_civil.setFixedHeight(32)
@@ -923,47 +1013,7 @@ class DigitizationPage(QWidget):
         self._btn_exp_civil_bm.clicked.connect(self._do_export_civil_bookmark)
         al.addWidget(self._btn_exp_civil_bm)
 
-        # ── Antecedentes ──
-        # Estas cuatro acciones vivían dentro de la isla "Registros Civiles",
-        # formando un muro de seis botones idénticos bajo un rótulo que no las
-        # describía. Separadas por destino, cada isla tiene 2 opciones y una
-        # sola acción primaria en la pestaña.
-        ant_grp = QGroupBox("Antecedentes")
-        antl = QVBoxLayout(ant_grp)
-        antl.setSpacing(8)
-
-        self._btn_exp_ant_single = QPushButton("PDF único con marcadores")
-        self._btn_exp_ant_single.setFixedHeight(32)
-        self._btn_exp_ant_single.setProperty("align", "left")
-        self._btn_exp_ant_single.clicked.connect(self._do_export_ant_single)
-        antl.addWidget(self._btn_exp_ant_single)
-
-        self._btn_exp_ant_split = QPushButton("Varios PDFs por marcador")
-        self._btn_exp_ant_split.setFixedHeight(32)
-        self._btn_exp_ant_split.setProperty("align", "left")
-        self._btn_exp_ant_split.clicked.connect(self._do_export_ant_split)
-        antl.addWidget(self._btn_exp_ant_split)
-
-        # ── Otros ──
-        otros_grp = QGroupBox("Otros")
-        ol = QVBoxLayout(otros_grp)
-        ol.setSpacing(8)
-
-        self._btn_exp_ant_orig = QPushButton("Exportar PDF original")
-        self._btn_exp_ant_orig.setFixedHeight(32)
-        self._btn_exp_ant_orig.setProperty("align", "left")
-        self._btn_exp_ant_orig.clicked.connect(self._do_export_original)
-        ol.addWidget(self._btn_exp_ant_orig)
-
-        self._btn_exp_merge = QPushButton("Unir PDFs externos…")
-        self._btn_exp_merge.setFixedHeight(32)
-        self._btn_exp_merge.setProperty("align", "left")
-        self._btn_exp_merge.clicked.connect(self._switch_merge_tab)
-        ol.addWidget(self._btn_exp_merge)
-
         v.addWidget(civil_grp)
-        v.addWidget(ant_grp)
-        v.addWidget(otros_grp)
         v.addStretch()
 
         scroll.setWidget(c)
@@ -1077,11 +1127,6 @@ class DigitizationPage(QWidget):
             item = QListWidgetItem(f"{prefix}{title}")
             item.setData(Qt.UserRole, (lvl, title))
             self._bm_list.addItem(item)
-
-    def _toggle_ant_range(self, state: int):
-        en = state == Qt.Checked
-        self._ant_desde.setEnabled(en)
-        self._ant_hasta.setEnabled(en)
 
     # ═══════════════════════════════════════════════════════════════
     #  INTERNAL: Info tab actions
@@ -1282,47 +1327,6 @@ class DigitizationPage(QWidget):
         f = self._export_get_folder()
         if f:
             self.export_bookmark_requested.emit(f)
-
-    def _do_export_original(self):
-        f = self._export_get_folder()
-        if f:
-            self.export_original_pdf_requested.emit(f)
-
-    def _switch_merge_tab(self):
-        """Placeholder — merge de PDFs externos."""
-        from PySide6.QtWidgets import QFileDialog, QMessageBox
-        folder = QFileDialog.getExistingDirectory(self, "Seleccionar carpeta con PDFs")
-        if not folder:
-            return
-        from pathlib import Path
-        pdfs = sorted(Path(folder).glob("*.pdf"))
-        if not pdfs:
-            QMessageBox.warning(self, "Sin PDFs", "No se encontraron archivos PDF en la carpeta.")
-            return
-        output = str(Path(folder) / "unificado.pdf")
-        self.merge_requested.emit(pdfs, output)
-
-    def _do_export_ant_single(self):
-        f = self._export_get_folder()
-        if not f:
-            return
-        params = {
-            "folder": f,
-            "desde": self._ant_desde.value() if self._ant_chk_range.isChecked() else 0,
-            "hasta": self._ant_hasta.value() if self._ant_chk_range.isChecked() else 0,
-        }
-        self.export_ant_single_pdf.emit(params)
-
-    def _do_export_ant_split(self):
-        f = self._export_get_folder()
-        if not f:
-            return
-        params = {
-            "folder": f,
-            "desde": self._ant_desde.value() if self._ant_chk_range.isChecked() else 0,
-            "hasta": self._ant_hasta.value() if self._ant_chk_range.isChecked() else 0,
-        }
-        self.export_ant_split_bookmark.emit(params)
 
     # ═══════════════════════════════════════════════════════════════
     #  INTERNAL: Import helpers
@@ -1623,9 +1627,6 @@ class DigitizationPage(QWidget):
         self._splitter.setVisible(False)
         self._rot_slider.setValue(0)
         self._export_folder.clear()
-        self._ant_chk_range.setChecked(False)
-        self._ant_desde.setValue(1)
-        self._ant_hasta.setValue(100)
         self._refresh_ocr_summary()
         self._refresh_info_tab()
         self._update_scanner_tab_visible()
@@ -1652,51 +1653,6 @@ class DigitizationPage(QWidget):
     def export_bookmark_error(self, msg: str):
         self._btn_exp_civil_bm.setEnabled(True)
         self._btn_exp_civil_bm.setText("  ZIP — un PDF por página (marcador)")
-
-    def export_single_started(self):
-        self._btn_exp_ant_single.setEnabled(False)
-        self._btn_exp_ant_single.setText("Generando…")
-
-    def export_single_finished(self, path: str):
-        self._btn_exp_ant_single.setEnabled(True)
-        self._btn_exp_ant_single.setText("  PDF único con marcadores")
-
-    def export_single_error(self, msg: str):
-        self._btn_exp_ant_single.setEnabled(True)
-        self._btn_exp_ant_single.setText("  PDF único con marcadores")
-
-    def export_split_started(self):
-        self._btn_exp_ant_split.setEnabled(False)
-        self._btn_exp_ant_split.setText("Generando…")
-
-    def export_split_finished(self, path: str):
-        self._btn_exp_ant_split.setEnabled(True)
-        self._btn_exp_ant_split.setText("  Varios PDFs por marcador")
-
-    def export_split_error(self, msg: str):
-        self._btn_exp_ant_split.setEnabled(True)
-        self._btn_exp_ant_split.setText("  Varios PDFs por marcador")
-
-    def export_original_started(self):
-        self._btn_exp_ant_orig.setEnabled(False)
-        self._btn_exp_ant_orig.setText("Generando…")
-
-    def export_original_finished(self, path: str):
-        self._btn_exp_ant_orig.setEnabled(True)
-        self._btn_exp_ant_orig.setText("Exportar PDF original")
-
-    def export_original_error(self, msg: str):
-        self._btn_exp_ant_orig.setEnabled(True)
-        self._btn_exp_ant_orig.setText("Exportar PDF original")
-
-    def merge_started(self):
-        pass
-
-    def merge_finished(self, path: str):
-        pass
-
-    def merge_error(self, msg: str):
-        pass
 
     # ── Bookmark request from context menu ──
 
@@ -1741,8 +1697,6 @@ class DigitizationPage(QWidget):
     def _set_export_buttons(self, enabled: bool, text: str | None = None):
         btns = [
             self._btn_exp_civil, self._btn_exp_civil_bm,
-            self._btn_exp_ant_single, self._btn_exp_ant_split,
-            self._btn_exp_ant_orig,
         ]
         for b in btns:
             b.setEnabled(enabled)

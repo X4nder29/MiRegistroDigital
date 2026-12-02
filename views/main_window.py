@@ -217,15 +217,16 @@ class MainWindow(QMainWindow):
             QMenu::item {{ padding:4px 14px; }}
             QMenu::item:selected {{ background:{SURFACE2}; }}
         """)
-        menu.addAction("Abrir proyecto\u2026", self._open_project, QKeySequence.Open)
-        menu.addAction("Guardar", self._save_project, QKeySequence.Save)
-        menu.addAction("Guardar como\u2026", self._save_project_as, QKeySequence("Ctrl+Shift+S"))
-        menu.addAction("Cerrar proyecto", self._close_project, QKeySequence("Ctrl+W"))
+        sc = lambda k, d: QKeySequence(self._cfg.get("shortcuts", k, d) or d)
+        menu.addAction("Abrir proyecto\u2026", self._open_project, sc("open_project", "Ctrl+O"))
+        menu.addAction("Guardar", self._save_project, sc("save", "Ctrl+S"))
+        menu.addAction("Guardar como\u2026", self._save_project_as, sc("save_as", "Ctrl+Shift+S"))
+        menu.addAction("Cerrar proyecto", self._close_project, sc("close_project", "Ctrl+W"))
         menu.addSeparator()
         self._close_tool_action = menu.addAction(
             "Cerrar herramienta", lambda: self._navigate("home"))
         menu.addSeparator()
-        menu.addAction("Salir", self.close, QKeySequence("Ctrl+Q"))
+        menu.addAction("Salir", self.close, sc("quit", "Ctrl+Q"))
         # Registrar las acciones en la ventana para que los atajos de teclado
         # funcionen aunque el menú desplegable no esté abierto/visible.
         self.addActions(menu.actions())
@@ -254,8 +255,10 @@ class MainWindow(QMainWindow):
         if self._safe_process_dialog() is None:
             self._process_dialog = ProcessListDialog(self)
             self._process_dialog.finished.connect(self._on_process_dialog_closed)
-            for j in self._export.all_jobs():
+            self._process_dialog.cancel_requested.connect(self._on_process_cancel_requested)
+            for j in self._export.all_jobs() + self._ocr.all_jobs():
                 self._process_dialog.add_job(j.id, j.label, j.total)
+                self._process_dialog.set_job_cancellable(j.id, j.is_active)
                 if j.status == JobStatus.RUNNING:
                     self._process_dialog.update_job(j.id, j.current, j.total)
                 elif j.status == JobStatus.DONE:
@@ -265,6 +268,14 @@ class MainWindow(QMainWindow):
                 elif j.status == JobStatus.CANCELLED:
                     self._process_dialog.set_job_cancelled(j.id)
             self._process_dialog.show()
+
+    @Slot(str)
+    def _on_process_cancel_requested(self, job_id: str):
+        """La ✕ del diálogo: el id decide qué controlador debe cancelar."""
+        if any(j.id == job_id for j in self._ocr.all_jobs()):
+            self._ocr.cancel_job(job_id)
+        else:
+            self._export.cancel_export(job_id)
 
     def _on_process_dialog_closed(self):
         self._process_dialog = None
@@ -690,10 +701,6 @@ class MainWindow(QMainWindow):
         # Export
         dp.export_civil_requested.connect(self._on_civil_export)
         dp.export_bookmark_requested.connect(self._on_civil_export_bookmark)
-        dp.export_original_pdf_requested.connect(self._on_export_original_pdf)
-        dp.export_ant_single_pdf.connect(self._on_ant_export_single_pdf)
-        dp.export_ant_split_bookmark.connect(self._on_ant_export_split_bookmark)
-        dp.merge_requested.connect(self._on_merge_pdfs)
 
         dp.set_parallel_workers(self._cfg.get("ocr", "parallel_workers", 4))
 
@@ -730,10 +737,17 @@ class MainWindow(QMainWindow):
         self._export.job_error.connect(self._on_process_error)
         self._export.job_cancelled.connect(self._on_process_cancelled)
 
+        # El OCR por lotes aparece en Procesos igual que una exportación.
+        self._ocr.job_created.connect(self._on_process_created)
+        self._ocr.job_progress.connect(self._on_process_progress)
+        self._ocr.job_done.connect(self._on_process_done)
+        self._ocr.job_cancelled.connect(self._on_process_cancelled)
+
         # Other pages
         self._sett_page.settings_saved.connect(
             lambda: self.statusBar().showMessage("Configuraci\u00f3n guardada", 3000))
         self._sett_page.settings_saved.connect(self._viz_page.on_settings_saved)
+        self._sett_page.settings_saved.connect(self._doc_page.on_settings_saved)
         self._viz.scan_started.connect(self._on_viz_scan_started)
         self._viz.scan_progress.connect(self._on_viz_scan_progress)
         self._viz.scan_finished.connect(self._on_viz_scan_finished)
@@ -999,22 +1013,6 @@ class MainWindow(QMainWindow):
         self._doc_page.set_comment(index, preview)
         self._mark_dirty()
 
-    @Slot(str)
-    def _on_export_original_pdf(self, folder: str):
-        logger.info("Exportaci\u00f3n PDF original solicitada -> %s", folder)
-        self._doc_page.export_original_started()
-        job_id = self._export.export_original_pdf(folder, "PDF original")
-        if not job_id:
-            self._doc_page.export_original_error("No hay p\u00e1ginas para exportar.")
-        else:
-            def done(jid: str, path: str):
-                self._doc_page.export_original_finished(path)
-                self._custom_handlers.pop(jid, None)
-            def err(jid: str, msg: str):
-                self._doc_page.export_original_error(msg)
-                self._custom_handlers.pop(jid, None)
-            self._custom_handlers[job_id] = (done, err)
-
     @staticmethod
     def _unique_path(path: Path) -> Path:
         if not path.exists():
@@ -1025,97 +1023,6 @@ class MainWindow(QMainWindow):
             if not p.exists():
                 return p
             i += 1
-
-    @Slot(list, str)
-    def _on_merge_pdfs(self, pdf_paths: list, output_path: str):
-        logger.info("Uni\u00f3n de PDFs solicitada -> %s", output_path)
-        from PySide6.QtCore import QThreadPool, QRunnable
-        import fitz
-
-        self._doc_page.merge_started()
-
-        class _Worker(QRunnable):
-            class S(QObject):
-                progress = Signal(int, int)
-                finished = Signal(str)
-                error    = Signal(str)
-            def __init__(self, paths, out):
-                super().__init__()
-                self.s = _Worker.S()
-                self.paths, self.out = paths, out
-            @Slot()
-            def run(self):
-                try:
-                    doc = fitz.Document()
-                    tocs = []
-                    page_offset = 0
-                    for i, p in enumerate(self.paths):
-                        self.s.progress.emit(i + 1, len(self.paths))
-                        src = fitz.Document(str(p))
-                        doc.insert_pdf(src)
-                        cnt = src.page_count
-                        src.close()
-                        tocs.append([1, p.stem, page_offset + 1])
-                        page_offset += cnt
-                    doc.set_toc(tocs)
-                    doc.save(self.out, garbage=4, deflate=True)
-                    doc.close()
-                    self.s.finished.emit(self.out)
-                except Exception as e:
-                    self.s.error.emit(str(e))
-
-        out_path = str(Path(output_path))
-        w = _Worker(pdf_paths, out_path)
-        w.s.progress.connect(self._doc_page.show_progress)
-        w.s.finished.connect(self._doc_page.merge_finished)
-        w.s.finished.connect(lambda _: self.statusBar().showMessage("PDFs unificados", 4000))
-        w.s.error.connect(self._doc_page.merge_error)
-        w.s.error.connect(lambda msg: self.statusBar().showMessage(msg, 4000))
-        QThreadPool.globalInstance().start(w)
-
-    @Slot(dict)
-    def _on_ant_export_single_pdf(self, params: dict):
-        logger.info("Antecedentes PDF \u00fanico solicitado -> %s", params.get("folder"))
-        self._doc_page.export_single_started()
-        output_name = self._project_path.stem + "_bookmarked.pdf" if self._project_path else None
-        job_id = self._export.export_ant_single_pdf(
-            params["folder"],
-            params.get("desde", 0),
-            params.get("hasta", 0),
-            "Antecedentes PDF \u00fanico",
-            output_name=output_name,
-        )
-        if not job_id:
-            self._doc_page.export_single_error("No hay p\u00e1ginas para exportar.")
-        else:
-            def done(jid: str, path: str):
-                self._doc_page.export_single_finished(path)
-                self._custom_handlers.pop(jid, None)
-            def err(jid: str, msg: str):
-                self._doc_page.export_single_error(msg)
-                self._custom_handlers.pop(jid, None)
-            self._custom_handlers[job_id] = (done, err)
-
-    @Slot(dict)
-    def _on_ant_export_split_bookmark(self, params: dict):
-        logger.info("Antecedentes por marcador solicitado -> %s", params.get("folder"))
-        self._doc_page.export_split_started()
-        job_id = self._export.export_ant_split_bookmark(
-            params["folder"],
-            params.get("desde", 0),
-            params.get("hasta", 0),
-            "Antecedentes por marcador",
-        )
-        if not job_id:
-            self._doc_page.export_split_error("No hay p\u00e1ginas con marcadores para dividir.")
-        else:
-            def done(jid: str, path: str):
-                self._doc_page.export_split_finished(path)
-                self._custom_handlers.pop(jid, None)
-            def err(jid: str, msg: str):
-                self._doc_page.export_split_error(msg)
-                self._custom_handlers.pop(jid, None)
-            self._custom_handlers[job_id] = (done, err)
 
     @Slot(object)
     def _on_job_created(self, job: Job):
@@ -1174,6 +1081,7 @@ class MainWindow(QMainWindow):
         dlg = self._safe_process_dialog()
         if dlg:
             dlg.add_job(job.id, job.label, job.total)
+            dlg.set_job_cancellable(job.id, True)
         self._update_process_btn()
 
     @Slot(str, int, int)
