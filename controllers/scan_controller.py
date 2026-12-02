@@ -29,6 +29,25 @@ except ImportError:
     _TWAIN_AVAILABLE = False
 
 
+# Nombres de las excepciones que pytwain lanza cuando el Data Source Manager de
+# TWAIN (twaindsm.dll) no se puede cargar, no hay driver instalado o no hay
+# ningún escáner conectado. Es una situación esperada en equipos sin hardware de
+# escaneo, no un fallo: quien la recibe la trata como "sin fuentes disponibles"
+# y no como un error.
+_NO_SCANNER_EXC_NAMES = frozenset({
+    "SMLoadFileFailed", "SMOpenFailed", "SMGetProcAddressFailed",
+    "NoDataSourceError",
+})
+
+
+def _is_no_scanner_error(e: BaseException) -> bool:
+    """True cuando *e* indica que falta el DSM/driver de TWAIN (twaindsm.dll) o
+    que no hay ningún escáner conectado — un estado esperado, no un defecto."""
+    if isinstance(e, FileNotFoundError):
+        return True
+    return type(e).__name__ in _NO_SCANNER_EXC_NAMES
+
+
 class _ImportWorker(QRunnable):
     class S(QObject):
         page     = Signal(np.ndarray, str, int, str, list)  # image, source, src_page, comment, bookmarks
@@ -275,13 +294,8 @@ class _TwainScan:
             logger.exception("Error durante el escaneo TWAIN")
             self.s.error.emit(self._friendly_error(e))
 
-    _NO_DRIVER_EXCEPTIONS = (
-        "SMLoadFileFailed", "SMOpenFailed", "SMGetProcAddressFailed",
-        "NoDataSourceError",
-    )
-
     def _friendly_error(self, e: Exception) -> str:
-        if type(e).__name__ in self._NO_DRIVER_EXCEPTIONS:
+        if _is_no_scanner_error(e):
             return self.NO_SCANNER_MSG
         return f"Error del escáner: {e}"
 
@@ -359,8 +373,14 @@ class ScanController(QObject):
         try:
             with twain.SourceManager() as sm:
                 return list(sm.source_list)
-        except Exception:
-            logger.exception("Error listando escáneres TWAIN")
+        except Exception as e:
+            if _is_no_scanner_error(e):
+                # Falta el DSM/driver de TWAIN o no hay ningún escáner conectado.
+                # Es esperado en equipos sin hardware de escaneo; se registra sin
+                # traza y la UI muestra "No se encontraron escáneres TWAIN".
+                logger.info("No hay escáner TWAIN disponible: %s", e)
+            else:
+                logger.exception("Error listando escáneres TWAIN")
             return []
 
     def start_scan(self, settings: ScanSettings, parent_hwnd: int = 0):
