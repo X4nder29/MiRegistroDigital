@@ -5,6 +5,7 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 from PySide6.QtGui import QFontDatabase, QIcon
 
+from utils import log_console
 from views.main_window import MainWindow
 from views.theme import apply_palette, STYLESHEET
 
@@ -13,18 +14,20 @@ def exception_hook(exc_type, exc_value, exc_tb):
     logger = logging.getLogger("docscan")
     logger.critical("Excepción no capturada",
                     exc_info=(exc_type, exc_value, exc_tb))
-    sys.__excepthook__(exc_type, exc_value, exc_tb)
+    # En la build sin consola sys.__stderr__ es None y el hook por defecto
+    # revienta; el logger ya dejó el stacktrace en el fichero y en la consola.
+    try:
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+    except Exception:
+        pass
 
 
 def main():
     sys.excepthook = exception_hook
 
-    logging.basicConfig(
-        level=logging.DEBUG,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt="%H:%M:%S",
-        stream=sys.stdout,
-    )
+    # Fichero rotativo + historial en memoria; el historial es lo que se vuelca
+    # en la consola de diagnóstico cuando se abre desde Configuración.
+    log_console.install(logging.DEBUG)
     logger = logging.getLogger("docscan")
 
     # Capturar warnings de Qt
@@ -44,6 +47,7 @@ def main():
     logger = logging.getLogger("docscan")
     logger.info("=" * 60)
     logger.info("MiRegistroDigital iniciando")
+    logger.info("Log de ejecución: %s", log_console.LOG_FILE)
     logger.info("=" * 60)
 
     app = QApplication(sys.argv)
