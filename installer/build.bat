@@ -33,6 +33,17 @@ if errorlevel 1 (
     )
 )
 
+REM --- Modelos de EasyOCR (se empaquetan en el .exe) ---
+REM  Descarga ~100 MB la primera vez; despues es instantaneo.
+echo.
+echo  Preparando modelos de EasyOCR...
+%PY% installer\fetch_easyocr_models.py
+if errorlevel 1 (
+    echo.
+    echo  ERROR: No se pudieron preparar los modelos de EasyOCR.
+    pause & exit /b 1
+)
+
 REM --- Limpiar builds anteriores ---
 REM  El directorio de trabajo de PyInstaller se llama como el .spec (docscan_pro),
 REM  no como el "name=" definido dentro de este.

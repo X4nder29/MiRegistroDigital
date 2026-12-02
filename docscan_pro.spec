@@ -37,6 +37,22 @@ DATAS = [("fonts", "fonts")] if font_path.exists() and any(font_path.iterdir()) 
 resources_path = Path("resources")
 DATAS += [("resources", "resources")] if resources_path.exists() else []
 
+# ── Modelos de EasyOCR ───────────────────────────────────────────────
+# Sin ellos el .exe intenta descargar ~100 MB en el primer OCR; se empaquetan
+# para que la herramienta funcione sin internet. `installer/build.bat` invoca
+# fetch_easyocr_models.py antes de llegar aquí.
+import sys as _sys
+_sys.path.insert(0, str(Path(".").resolve()))
+from utils.ocr_models import DIR_NAME as OCR_DIR, is_complete, missing, project_model_dir
+
+_ocr_dir = project_model_dir()
+if not is_complete(_ocr_dir):
+    raise SystemExit(
+        f"[spec] Faltan los modelos de EasyOCR en {_ocr_dir}: "
+        f"{', '.join(missing(_ocr_dir)) or 'directorio inexistente'}\n"
+        f"       Ejecuta: python installer/fetch_easyocr_models.py")
+DATAS += [(OCR_DIR, OCR_DIR)]
+
 DATAS += easyocr_datas + torch_datas + cv2_datas
 
 BINS = easyocr_bins + torch_bins + cv2_bins

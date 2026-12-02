@@ -7,6 +7,7 @@ import uuid
 class JobType(str, Enum):
     CIVIL        = "civil"
     ANTECEDENTES = "antecedentes"
+    OCR          = "ocr"
 
 
 class JobStatus(str, Enum):

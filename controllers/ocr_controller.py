@@ -6,9 +6,11 @@ import threading
 import numpy as np
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, Slot
 
+from models.job_model import Job, JobStatus, JobType
 from models.scan_model import ScanModel
 from models.config_model import ConfigModel
 from utils.image_utils import crop_right_margin, crop_to_area, enhance_for_ocr
+from utils.ocr_models import bundled_model_dir
 
 logger = logging.getLogger("docscan.ocr")
 
@@ -54,7 +56,19 @@ class _OCRWorker(QRunnable):
             with cls._reader_lock:
                 if (cls._reader is None or cls._reader_langs != langs or cls._reader_gpu != gpu):
                     logger.info("Creando nuevo reader EasyOCR (langs=%s gpu=%s)", langs, gpu)
-                    cls._reader = easyocr.Reader(langs, gpu=gpu, verbose=False)
+                    kwargs = {}
+                    model_dir = bundled_model_dir()
+                    if model_dir is not None:
+                        # Pesos empaquetados: se desactiva la descarga para que
+                        # un fallo de red no bloquee el OCR con un cuelgue largo.
+                        kwargs = {"model_storage_directory": str(model_dir),
+                                  "download_enabled": False}
+                        logger.info("Usando modelos empaquetados en %s", model_dir)
+                    else:
+                        logger.warning(
+                            "Modelos EasyOCR no empaquetados — se descargarán a "
+                            "~/.EasyOCR en el primer uso (requiere internet)")
+                    cls._reader = easyocr.Reader(langs, gpu=gpu, verbose=False, **kwargs)
                     cls._reader_langs = langs
                     cls._reader_gpu = gpu
                     logger.info("Reader EasyOCR creado")
@@ -135,6 +149,13 @@ class OCRController(QObject):
     ocr_all_done = Signal()
     ocr_error   = Signal(int, str)
 
+    # Mismos nombres que ExportController para que MainWindow los conecte a
+    # los mismos slots del diálogo de Procesos.
+    job_created   = Signal(object)          # Job
+    job_progress  = Signal(str, int, int)   # (id, current, total)
+    job_done      = Signal(str, str)        # (id, output_path)
+    job_cancelled = Signal(str)             # (id)
+
     def __init__(self, model: ScanModel, config: ConfigModel, parent=None):
         super().__init__(parent)
         self._m    = model
@@ -143,6 +164,8 @@ class OCRController(QObject):
         n = config.get("ocr", "parallel_workers", 4)
         self._pool.setMaxThreadCount(n)
         self._pending = 0
+        self._jobs: dict[str, Job] = {}
+        self._job: Job | None = None   # lote en curso (run_all)
         logger.info("OCRController iniciado, max threads=%d, easyocr=%s", n, _HAS_EASYOCR)
 
     @Slot(int)
@@ -166,6 +189,13 @@ class OCRController(QObject):
             return
         self._pending = len(pages)
         logger.info("run_all: %d páginas pendientes", self._pending)
+        # Sólo el lote genera un proceso visible; una página suelta termina
+        # antes de que la ventana de Procesos sirva de algo.
+        self._job = Job(job_type=JobType.OCR, status=JobStatus.RUNNING,
+                        label=f"OCR de {len(pages)} páginas",
+                        total=len(pages), current=0)
+        self._jobs[self._job.id] = self._job
+        self.job_created.emit(self._job)
         for p in pages:
             self._submit(p.index, p.display_image)
 
@@ -178,6 +208,19 @@ class OCRController(QObject):
         logger.info("cancel_all solicitado (pending=%d)", self._pending)
         _OCRWorker.cancel_all_instances()
         self._pending = 0
+        if self._job is not None:
+            self._job.status = JobStatus.CANCELLED
+            self.job_cancelled.emit(self._job.id)
+            self._job = None
+
+    @Slot(str)
+    def cancel_job(self, job_id: str):
+        """Cancela desde la ventana de Procesos. Ignora ids ajenos."""
+        if self._job is not None and self._job.id == job_id:
+            self.cancel_all()
+
+    def all_jobs(self) -> list[Job]:
+        return list(self._jobs.values())
 
     @Slot(int, str)
     def override(self, index: int, serial: str):
@@ -218,6 +261,13 @@ class OCRController(QObject):
             return
         self._pending -= 1
         logger.debug("_dec: pending=%d", self._pending)
+        if self._job is not None:
+            self._job.current = self._job.total - self._pending
+            self.job_progress.emit(self._job.id, self._job.current, self._job.total)
         if self._pending == 0:
             logger.info("OCR completado — todas las páginas procesadas")
+            if self._job is not None:
+                self._job.status = JobStatus.DONE
+                self.job_done.emit(self._job.id, "")
+                self._job = None
             self.ocr_all_done.emit()

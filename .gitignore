@@ -30,3 +30,6 @@ scratch_*.pdf
 
 # opencode workspace
 .opencode/
+
+# Modelos de EasyOCR: ~100 MB descargados por installer/fetch_easyocr_models.py
+easyocr_models/
