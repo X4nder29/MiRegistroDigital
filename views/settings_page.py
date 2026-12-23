@@ -150,6 +150,7 @@ class SettingsPage(QWidget):
         ("zoom_in", "Acercar:"),
         ("zoom_out", "Alejar:"),
         ("zoom_fit", "Ajustar a ventana:"),
+        ("dual_page", "Vista doble de páginas:"),
         ("open_project", "Abrir proyecto:"),
         ("save", "Guardar:"),
         ("save_as", "Guardar como:"),

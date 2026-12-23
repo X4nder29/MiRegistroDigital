@@ -123,6 +123,34 @@ def overlay_comment(image: np.ndarray, text: str) -> np.ndarray:
     return out
 
 
+def _bgr(img: np.ndarray) -> np.ndarray:
+    if img.ndim == 2:
+        return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    if img.shape[2] == 4:
+        return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+    return img
+
+
+def compose_side_by_side(left: np.ndarray, right: np.ndarray, gap: int = 24,
+                         bg: Tuple[int, int, int] = (11, 10, 10)) -> np.ndarray:
+    """Une dos páginas en horizontal para la vista doble (BGR, 3 canales).
+
+    La derecha se escala al alto de la izquierda conservando su proporción, y
+    entre ambas queda una franja de ``gap`` px del color ``bg`` (BGR).
+    """
+    left, right = _bgr(left), _bgr(right)
+    h = left.shape[0]
+    rh, rw = right.shape[:2]
+    if rh != h:
+        new_w = max(1, round(rw * h / rh))
+        interp = cv2.INTER_AREA if rh > h else cv2.INTER_LINEAR
+        right = cv2.resize(right, (new_w, h), interpolation=interp)
+    sep = np.empty((h, max(0, gap), 3), dtype=np.uint8)
+    sep[:] = bg
+    return np.ascontiguousarray(np.hstack((left.astype(np.uint8, copy=False), sep,
+                                           right.astype(np.uint8, copy=False))))
+
+
 def _gray(img: np.ndarray) -> np.ndarray:
     if img.ndim == 2:
         return img

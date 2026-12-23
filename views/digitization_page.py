@@ -18,8 +18,9 @@ from PySide6.QtGui import (
 from views.widgets import ThumbnailGrid, ImageViewer
 from models.config_model import ConfigModel
 from models.scan_settings import ScanSettings
+from utils.image_utils import compose_side_by_side
 from views.theme import (
-    SURFACE, SURFACE2, SURFACE3, BG, BORDER,
+    SURFACE, SURFACE2, SURFACE3, BG, BORDER, ACCENT,
     TEXT, TEXT_SEC, TEXT_DIM, SUCCESS, DANGER, WARNING, INFO,
     ACCENT2, pill_qss, COMPACT_LIST_QSS, _hex_to_rgba,
 )
@@ -241,6 +242,15 @@ class DigitizationPage(QWidget):
         self._sc_bookmark_inc = QShortcut(QKeySequence(inc_seq), self,
                                           self._shortcut_add_numbered_bookmark)
 
+        # Alterna la vista doble (mismo efecto que el botón ▯▯ de la tira).
+        self._sc_dual = QShortcut(QKeySequence(self._dual_shortcut()), self,
+                                  lambda: self._btn_dual.toggle())
+
+    def _dual_shortcut(self) -> str:
+        if self._cfg:
+            return self._cfg.get("shortcuts", "dual_page", "Ctrl+D") or "Ctrl+D"
+        return "Ctrl+D"
+
     def _cancel_ocr_area(self):
         """Esc: abandona la selección de área si está activa (si no, nada)."""
         if self._btn_ocr_area.isChecked():
@@ -328,6 +338,8 @@ class DigitizationPage(QWidget):
         self._sc_bookmark_inc.setKey(
             QKeySequence(self._cfg.get("shortcuts", "bookmark_increment",
                                        "Ctrl+Shift+B")))
+        self._sc_dual.setKey(QKeySequence(self._dual_shortcut()))
+        self._btn_dual.setToolTip(self._dual_tooltip())
 
     def _build_empty_state(self) -> QWidget:
         w = QWidget()
@@ -416,6 +428,52 @@ class DigitizationPage(QWidget):
 
     def _zoom_fit(self):
         self.viewer.zoom_fit()
+
+    # ── Vista doble ──
+
+    # BG del tema en BGR: la franja entre las dos páginas se funde con el lienzo.
+    _BG_BGR = (int(BG[5:7], 16), int(BG[3:5], 16), int(BG[1:3], 16))
+
+    def _dual_tooltip(self) -> str:
+        return f"Vista doble de páginas ({self._dual_shortcut()})"
+
+    def _set_dual_view(self, on: bool):
+        if self._cfg:
+            self._cfg.set("ui", "dual_page", bool(on))
+        self._refresh_viewer()
+
+    def _dual_active(self) -> bool:
+        """Vista doble encendida y no en modo selección de área: las
+        coordenadas normalizadas del área se refieren a UNA página, sobre la
+        imagen compuesta se calcularían mal."""
+        btn = getattr(self, "_btn_dual", None)
+        if btn is None or not btn.isChecked():
+            return False
+        area = getattr(self, "_btn_ocr_area", None)
+        return not (area is not None and area.isChecked())
+
+    def _page_model(self):
+        """Modelo de páginas de MainWindow. self.window() y no activeWindow():
+        este último es None o un diálogo cuando la ventana no tiene el foco."""
+        return getattr(self.window(), "_model", None)
+
+    def _refresh_viewer(self, image=None):
+        """Punto único para pintar la página actual en el visor. En vista doble
+        compone la actual y la siguiente; en la última página, solo la actual.
+        ``image`` permite pasar la imagen actual cuando el llamador ya la tiene."""
+        model = self._page_model()
+        if image is None:
+            page = model.get(self._current_idx) if (
+                model is not None and self._current_idx >= 0) else None
+            if page is None:
+                return
+            image = page.display_image
+        if image is not None and model is not None and self._dual_active():
+            nxt = model.get(self._current_idx + 1)
+            if nxt is not None and nxt.display_image is not None:
+                image = compose_side_by_side(image, nxt.display_image,
+                                             bg=self._BG_BGR)
+        self.viewer.set_image(image)
 
     # ── Right tabbed panel ──
 
@@ -510,6 +568,9 @@ class DigitizationPage(QWidget):
             }}
             QPushButton:hover {{ background: {SURFACE3}; color: {TEXT}; }}
             QPushButton:pressed {{ background: {BORDER}; color: {TEXT}; }}
+            /* La hoja global no estiliza :checked; sin esto el botón de vista
+               doble no mostraría si está activo. */
+            QPushButton:checked {{ background: {SURFACE3}; color: {ACCENT}; }}
         """)
         lay = QVBoxLayout(w)
         lay.setContentsMargins(5, 8, 5, 10)
@@ -537,6 +598,20 @@ class DigitizationPage(QWidget):
             lay.addWidget(b, 0, Qt.AlignHCenter)
             if gap_after:
                 lay.addSpacing(6)
+
+        # Vista doble: página actual + siguiente. Separada del zoom por un hueco.
+        lay.addSpacing(6)
+        self._btn_dual = QPushButton("▯▯")
+        self._btn_dual.setCheckable(True)
+        self._btn_dual.setFixedSize(40, 32)
+        self._btn_dual.setStyleSheet("font-size: 11pt;")
+        self._btn_dual.setToolTip(self._dual_tooltip())
+        self._btn_dual.setCursor(Qt.PointingHandCursor)
+        self._btn_dual.setFocusPolicy(Qt.NoFocus)
+        self._btn_dual.setChecked(
+            bool(self._cfg.get("ui", "dual_page", False)) if self._cfg else False)
+        self._btn_dual.toggled.connect(self._set_dual_view)
+        lay.addWidget(self._btn_dual, 0, Qt.AlignHCenter)
         return w
 
     def _reposition_zoom_bar(self):
@@ -946,6 +1021,9 @@ class DigitizationPage(QWidget):
 
     def _toggle_ocr_area(self, checked: bool):
         """Activa/desactiva el modo de selección de área sobre la vista previa."""
+        # El área se dibuja sobre UNA página: en vista doble, pasar a una sola
+        # mientras dure el modo (y volver a dos al salir).
+        self._refresh_viewer()
         self.viewer.enable_area_selection(checked)
         self._set_area_mode_indicator(checked)
         if checked:
@@ -1058,13 +1136,7 @@ class DigitizationPage(QWidget):
     def _update_viewer_current(self):
         """Muestra en el visor central la página seleccionada. Antes el visor
         solo se actualizaba al añadir páginas, no al cambiar de selección."""
-        from PySide6.QtWidgets import QApplication
-        mw = QApplication.instance().activeWindow()
-        if not mw or not hasattr(mw, '_model') or self._current_idx < 0:
-            return
-        page = mw._model.get(self._current_idx)
-        if page is not None:
-            self.viewer.set_image(page.display_image)
+        self._refresh_viewer()
 
     def _navigate_page(self, delta: int):
         """Navegación con flechas ← / →: selecciona la página anterior/siguiente
@@ -1449,8 +1521,8 @@ class DigitizationPage(QWidget):
         self._empty.setVisible(False)
         self._splitter.setVisible(True)
         self.grid.add_page(index, image)
-        self.viewer.set_image(image)
         self._current_idx = index
+        self._refresh_viewer(image)
         self._ocr_table.blockSignals(True)
         self._add_ocr_row(index, image)
         self._ocr_table.blockSignals(False)
@@ -1525,11 +1597,13 @@ class DigitizationPage(QWidget):
     def update_page(self, index: int, image):
         self.grid.update_image(index, image)
         if index == self._current_idx:
-            self.viewer.set_image(image)
+            self._refresh_viewer(image)
+        elif index == self._current_idx + 1 and self._dual_active():
+            self._refresh_viewer()  # cambió la página de la derecha
 
     def show_page(self, index: int, image):
         self._current_idx = index
-        self.viewer.set_image(image)
+        self._refresh_viewer(image)
         self.grid.select(index)
         self._refresh_info_tab()
 
@@ -1624,7 +1698,7 @@ class DigitizationPage(QWidget):
             restore = max(0, min(restore, len(pages_data) - 1))
             self._current_idx = restore
             self.grid.select(restore)
-            self.viewer.set_image(pages_data[restore].display_image)
+            self._refresh_viewer(pages_data[restore].display_image)
         else:
             self._empty.setVisible(True)
             self._splitter.setVisible(False)
