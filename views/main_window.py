@@ -801,8 +801,8 @@ class MainWindow(QMainWindow):
         dp.parallel_workers_changed.connect(self._on_parallel_workers_changed)
 
         # Export
-        dp.export_civil_requested.connect(self._on_civil_export)
-        dp.export_bookmark_requested.connect(self._on_civil_export_bookmark)
+        dp.export_ant_single_pdf.connect(self._on_ant_export_single_pdf)
+        dp.export_ant_split_bookmark.connect(self._on_ant_export_split_bookmark)
 
         dp.set_parallel_workers(self._cfg.get("ocr", "parallel_workers", 4))
 
@@ -1094,27 +1094,61 @@ class MainWindow(QMainWindow):
         self._doc_page.rebuild(pages)
         self._mark_dirty()
 
-    @Slot(str)
-    def _on_civil_export(self, folder: str):
-        logger.info("Exportaci\u00f3n civil solicitada -> %s", folder)
-        self._doc_page.export_started()
-        job_id = self._export.export_civil(folder, "Registros Civiles")
-        if not job_id:
-            self._doc_page.export_error("No hay p\u00e1ginas para exportar.")
+    def _ant_serial_args(self) -> dict:
+        """serial_ini/padding de la sección 'antecedentes' de la configuración."""
+        return {
+            "serial_ini": self._cfg.get("antecedentes", "serial_inicial", 1),
+            "padding": self._cfg.get("antecedentes", "serial_padding", 5),
+        }
 
-    @Slot(str)
-    def _on_civil_export_bookmark(self, folder: str):
-        logger.info("Exportaci\u00f3n civil por marcador solicitada -> %s", folder)
-        self._doc_page.export_bookmark_started()
-        job_id = self._export.export_civil_bookmark(folder, "Registros por marcador")
+    @Slot(dict)
+    def _on_ant_export_single_pdf(self, params: dict):
+        logger.info("Antecedentes PDF único solicitado -> %s", params.get("folder"))
+        self._doc_page.export_single_started()
+        output_name = self._project_path.stem + "_bookmarked.pdf" if self._project_path else None
+        # Argumentos por nombre: la firma lleva serial_ini/padding antes de
+        # desde/hasta, y pasarlos por posición los desplazaba (TypeError).
+        job_id = self._export.export_ant_single_pdf(
+            params["folder"],
+            desde=params.get("desde", 0),
+            hasta=params.get("hasta", 0),
+            label="Antecedentes PDF único",
+            output_name=output_name,
+            **self._ant_serial_args(),
+        )
         if not job_id:
-            self._doc_page.export_bookmark_error("No hay p\u00e1ginas para exportar.")
+            self._doc_page.export_single_error("No hay páginas para exportar.")
+            self.statusBar().showMessage("No hay páginas para exportar.", 4000)
         else:
             def done(jid: str, path: str):
-                self._doc_page.export_bookmark_finished(path)
+                self._doc_page.export_single_finished(path)
                 self._custom_handlers.pop(jid, None)
             def err(jid: str, msg: str):
-                self._doc_page.export_bookmark_error(msg)
+                self._doc_page.export_single_error(msg)
+                self._custom_handlers.pop(jid, None)
+            self._custom_handlers[job_id] = (done, err)
+
+    @Slot(dict)
+    def _on_ant_export_split_bookmark(self, params: dict):
+        logger.info("Antecedentes por marcador solicitado -> %s", params.get("folder"))
+        self._doc_page.export_split_started()
+        job_id = self._export.export_ant_split_bookmark(
+            params["folder"],
+            desde=params.get("desde", 0),
+            hasta=params.get("hasta", 0),
+            label="Antecedentes por marcador",
+            **self._ant_serial_args(),
+        )
+        if not job_id:
+            msg = "No hay páginas con marcadores para dividir."
+            self._doc_page.export_split_error(msg)
+            self.statusBar().showMessage(msg, 4000)
+        else:
+            def done(jid: str, path: str):
+                self._doc_page.export_split_finished(path)
+                self._custom_handlers.pop(jid, None)
+            def err(jid: str, msg: str):
+                self._doc_page.export_split_error(msg)
                 self._custom_handlers.pop(jid, None)
             self._custom_handlers[job_id] = (done, err)
 
@@ -1173,7 +1207,11 @@ class MainWindow(QMainWindow):
     @Slot(str)
     def _on_job_cancelled(self, job_id: str):
         logger.info("Trabajo cancelado: %s", job_id)
-        self._custom_handlers.pop(job_id, None)
+        # Restaura el botón de la exportación cancelada (si no, se queda en
+        # "Generando…" deshabilitado).
+        handlers = self._custom_handlers.pop(job_id, None)
+        if handlers:
+            handlers[1](job_id, "Cancelado por el usuario")
         self.statusBar().showMessage("Exportaci\u00f3n cancelada", 4000)
 
     # Process dialog updates

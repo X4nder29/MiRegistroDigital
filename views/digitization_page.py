@@ -150,8 +150,8 @@ class DigitizationPage(QWidget):
     page_reordered_seq = Signal(list)
 
     # ── Export ──
-    export_civil_requested       = Signal(str)
-    export_bookmark_requested    = Signal(str)
+    export_ant_single_pdf         = Signal(dict)
+    export_ant_split_bookmark     = Signal(dict)
 
     # Tabla OCR: 4 columnas. Marcador/Comentario se muestran en la pestaña Info
     # y en las miniaturas, no aquí.
@@ -995,25 +995,49 @@ class DigitizationPage(QWidget):
         fl.addWidget(btn_browse)
         v.addWidget(folder_grp)
 
-        # ── Registros Civiles ──
-        civil_grp = QGroupBox("Registros Civiles")
-        al = QVBoxLayout(civil_grp)
-        al.setSpacing(8)
+        # ── Antecedentes ──
+        # Únicas exportaciones de la pestaña. El rango filtra ambas.
+        ant_grp = QGroupBox("Antecedentes")
+        antl = QVBoxLayout(ant_grp)
+        antl.setSpacing(8)
 
-        self._btn_exp_civil = QPushButton("ZIP — un PDF por página (serial)")
-        self._btn_exp_civil.setProperty("primary", True)
-        self._btn_exp_civil.setFixedHeight(32)
-        self._btn_exp_civil.setProperty("align", "left")
-        self._btn_exp_civil.clicked.connect(self._do_export_civil)
-        al.addWidget(self._btn_exp_civil)
+        rng_row = QHBoxLayout()
+        rng_row.setSpacing(8)
+        self._ant_chk_range = QCheckBox("Rango")
+        self._ant_chk_range.stateChanged.connect(self._toggle_ant_range)
+        self._ant_desde = QSpinBox()
+        self._ant_desde.setRange(1, 9999)
+        self._ant_desde.setEnabled(False)
+        self._ant_desde.setFixedWidth(78)
+        self._ant_hasta = QSpinBox()
+        self._ant_hasta.setRange(1, 9999)
+        self._ant_hasta.setValue(100)
+        self._ant_hasta.setEnabled(False)
+        self._ant_hasta.setFixedWidth(78)
+        rng_row.addWidget(self._ant_chk_range)
+        rng_row.addWidget(QLabel("Desde:"))
+        rng_row.addWidget(self._ant_desde)
+        rng_row.addWidget(QLabel("Hasta:"))
+        rng_row.addWidget(self._ant_hasta)
+        rng_row.addStretch()
+        antl.addLayout(rng_row)
 
-        self._btn_exp_civil_bm = QPushButton("ZIP — un PDF por página (marcador)")
-        self._btn_exp_civil_bm.setFixedHeight(32)
-        self._btn_exp_civil_bm.setProperty("align", "left")
-        self._btn_exp_civil_bm.clicked.connect(self._do_export_civil_bookmark)
-        al.addWidget(self._btn_exp_civil_bm)
+        antl.addSpacing(8)  # separa el filtro (rango) de las acciones de exportación
 
-        v.addWidget(civil_grp)
+        self._btn_exp_ant_single = QPushButton("PDF único con marcadores")
+        self._btn_exp_ant_single.setProperty("primary", True)
+        self._btn_exp_ant_single.setFixedHeight(32)
+        self._btn_exp_ant_single.setProperty("align", "left")
+        self._btn_exp_ant_single.clicked.connect(self._do_export_ant_single)
+        antl.addWidget(self._btn_exp_ant_single)
+
+        self._btn_exp_ant_split = QPushButton("Varios PDFs por marcador")
+        self._btn_exp_ant_split.setFixedHeight(32)
+        self._btn_exp_ant_split.setProperty("align", "left")
+        self._btn_exp_ant_split.clicked.connect(self._do_export_ant_split)
+        antl.addWidget(self._btn_exp_ant_split)
+
+        v.addWidget(ant_grp)
         v.addStretch()
 
         scroll.setWidget(c)
@@ -1318,15 +1342,28 @@ class DigitizationPage(QWidget):
             return None
         return folder
 
-    def _do_export_civil(self):
-        f = self._export_get_folder()
-        if f:
-            self.export_civil_requested.emit(f)
+    def _toggle_ant_range(self, state: int):
+        en = Qt.CheckState(state) == Qt.CheckState.Checked
+        self._ant_desde.setEnabled(en)
+        self._ant_hasta.setEnabled(en)
 
-    def _do_export_civil_bookmark(self):
+    def _ant_range_params(self, folder: str) -> dict:
+        use_range = self._ant_chk_range.isChecked()
+        return {
+            "folder": folder,
+            "desde": self._ant_desde.value() if use_range else 0,
+            "hasta": self._ant_hasta.value() if use_range else 0,
+        }
+
+    def _do_export_ant_single(self):
         f = self._export_get_folder()
         if f:
-            self.export_bookmark_requested.emit(f)
+            self.export_ant_single_pdf.emit(self._ant_range_params(f))
+
+    def _do_export_ant_split(self):
+        f = self._export_get_folder()
+        if f:
+            self.export_ant_split_bookmark.emit(self._ant_range_params(f))
 
     # ═══════════════════════════════════════════════════════════════
     #  INTERNAL: Import helpers
@@ -1627,32 +1664,44 @@ class DigitizationPage(QWidget):
         self._splitter.setVisible(False)
         self._rot_slider.setValue(0)
         self._export_folder.clear()
+        self._ant_chk_range.setChecked(False)
+        self._ant_desde.setValue(1)
+        self._ant_hasta.setValue(100)
         self._refresh_ocr_summary()
         self._refresh_info_tab()
         self._update_scanner_tab_visible()
 
     # ── Export method stubs (for MainWindow feedback) ──
 
-    def export_started(self):
-        self._set_export_buttons(False, "Generando…")
-
     def export_finished(self, path: str):
-        self._set_export_buttons(True)
+        """Fallback de MainWindow para trabajos sin manejador propio."""
+        self.export_single_finished(path)
+        self.export_split_finished(path)
 
     def export_error(self, msg: str):
-        self._set_export_buttons(True)
+        self.export_finished("")
 
-    def export_bookmark_started(self):
-        self._btn_exp_civil_bm.setEnabled(False)
-        self._btn_exp_civil_bm.setText("Generando…")
+    def export_single_started(self):
+        self._btn_exp_ant_single.setEnabled(False)
+        self._btn_exp_ant_single.setText("Generando…")
 
-    def export_bookmark_finished(self, path: str):
-        self._btn_exp_civil_bm.setEnabled(True)
-        self._btn_exp_civil_bm.setText("  ZIP — un PDF por página (marcador)")
+    def export_single_finished(self, path: str):
+        self._btn_exp_ant_single.setEnabled(True)
+        self._btn_exp_ant_single.setText("PDF único con marcadores")
 
-    def export_bookmark_error(self, msg: str):
-        self._btn_exp_civil_bm.setEnabled(True)
-        self._btn_exp_civil_bm.setText("  ZIP — un PDF por página (marcador)")
+    def export_single_error(self, msg: str):
+        self.export_single_finished("")
+
+    def export_split_started(self):
+        self._btn_exp_ant_split.setEnabled(False)
+        self._btn_exp_ant_split.setText("Generando…")
+
+    def export_split_finished(self, path: str):
+        self._btn_exp_ant_split.setEnabled(True)
+        self._btn_exp_ant_split.setText("Varios PDFs por marcador")
+
+    def export_split_error(self, msg: str):
+        self.export_split_finished("")
 
     # ── Bookmark request from context menu ──
 
@@ -1693,12 +1742,3 @@ class DigitizationPage(QWidget):
             if item and item.data(Qt.UserRole) == page_index:
                 return r
         return -1
-
-    def _set_export_buttons(self, enabled: bool, text: str | None = None):
-        btns = [
-            self._btn_exp_civil, self._btn_exp_civil_bm,
-        ]
-        for b in btns:
-            b.setEnabled(enabled)
-        if text and not enabled:
-            self._btn_exp_civil.setText(text)

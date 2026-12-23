@@ -16,6 +16,10 @@ def sanitize(name: str) -> str:
     return _BAD.sub("_", name).strip(". ") or "archivo"
 
 
+def serial_str(n: int, padding: int = 5) -> str:
+    return str(n).zfill(padding)
+
+
 def ts_name(prefix: str, ext: str = ".zip") -> str:
     return f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
 
@@ -58,8 +62,9 @@ def build_zip(entries: dict[str, bytes], path: Path):
 def combine_registro_antecedente(registro_path: Path, antecedente_path: Path, out_path: Path) -> Path:
     """Combina registro_path y antecedente_path en un solo PDF, registro primero.
 
-    Misma lógica que MainWindow._on_merge_pdfs (views/main_window.py) pero fija a
-    exactamente estas dos fuentes, con marcadores "Registro"/"Antecedente".
+    Patrón de referencia para unir PDFs con PyMuPDF: fitz.Document() →
+    insert_pdf(src) por fuente en orden → TOC con un marcador por fuente
+    ("Registro"/"Antecedente") → save(garbage=4, deflate=True).
     """
     import fitz
     out_path.parent.mkdir(parents=True, exist_ok=True)
